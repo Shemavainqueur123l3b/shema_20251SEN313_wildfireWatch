@@ -1,0 +1,156 @@
+SQL> DECLARE
+  2    v_pass PLS_INTEGER := 0;
+  3    v_fail PLS_INTEGER := 0;
+  4    v_sat    satellite.satellite_id%TYPE;
+  5    v_alert  fire_alert.alert_id%TYPE;
+  6    v_alert2 fire_alert.alert_id%TYPE;
+  7    v_post   ranger_post.post_id%TYPE;
+  8    v_resp   alert_response.response_id%TYPE;
+  9    v_resp2  alert_response.response_id%TYPE;
+ 10    v_closed fire_alert.alert_id%TYPE;
+ 11    v_ins    PLS_INTEGER;
+ 12    v_rej    PLS_INTEGER;
+ 13    v_when1  DATE := TO_DATE('2019-12-31 12:00', 'YYYY-MM-DD HH24:MI');
+ 14    v_when2  DATE := TO_DATE('2019-12-30 12:00', 'YYYY-MM-DD HH24:MI');
+ 15    v_when3  DATE := TO_DATE('2019-12-29 12:00', 'YYYY-MM-DD HH24:MI');
+ 16    PROCEDURE check_eq (p_name VARCHAR2, p_expected VARCHAR2, p_actual VARCHAR2) IS
+ 17    BEGIN
+ 18      IF p_expected = p_actual OR (p_expected IS NULL AND p_actual IS NULL) THEN
+ 19        v_pass := v_pass + 1;
+ 20        DBMS_OUTPUT.PUT_LINE('PASS | ' || p_name || ' | expected=' || NVL(p_expected, 'NULL') || ' | actual=' || NVL(p_actual, 'NULL'));
+ 21      ELSE
+ 22        v_fail := v_fail + 1;
+ 23        DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected=' || NVL(p_expected, 'NULL') || ' | actual=' || NVL(p_actual, 'NULL'));
+ 24      END IF;
+ 25    END;
+ 26    -- Runs a PL/SQL block that must raise the given error number
+ 27    PROCEDURE expect_error (p_name VARCHAR2, p_code PLS_INTEGER, p_block VARCHAR2) IS
+ 28    BEGIN
+ 29      EXECUTE IMMEDIATE p_block;
+ 30      v_fail := v_fail + 1;
+ 31      DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected error ' || p_code || ' | actual=no error');
+ 32    EXCEPTION WHEN OTHERS THEN
+ 33      IF SQLCODE = p_code THEN
+ 34        v_pass := v_pass + 1;
+ 35        DBMS_OUTPUT.PUT_LINE('PASS | ' || p_name || ' | expected error ' || p_code || ' | actual=' || SUBSTR(SQLERRM, 1, 110));
+ 36      ELSE
+ 37        v_fail := v_fail + 1;
+ 38        DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected error ' || p_code || ' | actual=' || SUBSTR(SQLERRM, 1, 110));
+ 39      END IF;
+ 40    END;
+ 41    -- Runs a query that returns one value and gives it back as text (PL/SQL cannot take a subquery as an argument)
+ 42    FUNCTION qv (p_sql VARCHAR2) RETURN VARCHAR2 IS
+ 43      v VARCHAR2(4000);
+ 44    BEGIN
+ 45      EXECUTE IMMEDIATE p_sql INTO v;
+ 46      RETURN v;
+ 47    END;
+ 48    PROCEDURE add_det (p_when DATE, p_lon NUMBER, p_conf NUMBER, p_frp NUMBER, p_lat NUMBER DEFAULT -1.5) IS
+ 49    BEGIN
+ 50      INSERT INTO hotspot_detection (batch_id, satellite_id, type_code, latitude, longitude, acq_datetime,
+ 51                                     brightness_k, bright_t31_k, scan_km, track_km, frp_mw, confidence, day_night)
+ 52      VALUES ((SELECT MIN(batch_id) FROM import_batch), (SELECT MIN(satellite_id) FROM satellite), 0, p_lat, p_lon, p_when,
+ 53              330, 300, 1, 1, p_frp, p_conf, 'D');
+ 54    END;
+ 55  BEGIN
+ 56    SELECT MIN(satellite_id) INTO v_sat FROM satellite;
+ 57  
+ 58    --------------------------------------------------------------- sp_open_alert
+ 59    add_det(v_when1, 30.5000, 90, 120);   -- strongest detection of the pass
+ 60    add_det(v_when1, 30.5100, 60, 10);    -- weaker detection of the same pass
+ 61    sp_open_alert(v_when1, v_sat, v_alert);
+ 62    check_eq('open_alert: risk level from the strongest detection', 'CRITICAL', qv('SELECT risk_level FROM fire_alert WHERE alert_id = ' || v_alert));
+ 63    check_eq('open_alert: status starts OPEN',                      'OPEN',     qv('SELECT status FROM fire_alert WHERE alert_id = ' || v_alert));
+ 64    check_eq('open_alert: both detections linked',                  '2',        qv('SELECT COUNT(*) FROM hotspot_detection WHERE alert_id = ' || v_alert));
+ 65    check_eq('open_alert: opened 30 minutes after the pass',        '30',
+ 66             qv(q'[SELECT ROUND((opened_at - TO_DATE('2019-12-31 12:00','YYYY-MM-DD HH24:MI')) * 1440) FROM fire_alert WHERE alert_id = ]' || v_alert));
+ 67  
+ 68    add_det(v_when2, 30.5000, 80, 20);    -- confidence exactly at the threshold
+ 69    sp_open_alert(v_when2, v_sat, v_alert2);
+ 70    check_eq('open_alert: confidence 80 exactly opens (edge)',      'MEDIUM',   qv('SELECT risk_level FROM fire_alert WHERE alert_id = ' || v_alert2));
+ 71  
+ 72    add_det(v_when3, 30.5000, 79, 20);    -- one below the threshold
+ 73    expect_error('open_alert: confidence 79 is refused (edge)', -20104,
+ 74       q'[DECLARE a NUMBER; BEGIN sp_open_alert(TO_DATE('2019-12-29 12:00','YYYY-MM-DD HH24:MI'), ]' || v_sat || ', a); END;');
+ 75    expect_error('open_alert: pass with no detections', -20101,
+ 76       q'[DECLARE a NUMBER; BEGIN sp_open_alert(TO_DATE('1999-01-01 00:00','YYYY-MM-DD HH24:MI'), ]' || v_sat || ', a); END;');
+ 77    expect_error('open_alert: same pass twice (already assigned)', -20101,
+ 78       q'[DECLARE a NUMBER; BEGIN sp_open_alert(TO_DATE('2019-12-31 12:00','YYYY-MM-DD HH24:MI'), ]' || v_sat || ', a); END;');
+ 79  
+ 80    --------------------------------------------------------------- sp_assign_post
+ 81    v_post := NULL;
+ 82    sp_assign_post(v_alert, v_post, v_resp);
+ 83    check_eq('assign_post: NULL post picks the nearest', 'Gatsibo Forest Post', qv('SELECT post_name FROM ranger_post WHERE post_id = ' || v_post));
+ 84    check_eq('assign_post: response row created',        '1',          qv('SELECT COUNT(*) FROM alert_response WHERE response_id = ' || v_resp || ' AND post_id = ' || v_post));
+ 85    check_eq('assign_post: team of 2 rangers',           '2',          qv('SELECT COUNT(*) FROM response_ranger WHERE response_id = ' || v_resp));
+ 86    check_eq('assign_post: one team leader',             '1',          qv('SELECT COUNT(*) FROM response_ranger WHERE role_on_team = ''LEADER'' AND response_id = ' || v_resp));
+ 87    check_eq('assign_post: alert becomes DISPATCHED',    'DISPATCHED', qv('SELECT status FROM fire_alert WHERE alert_id = ' || v_alert));
+ 88  
+ 89    SELECT post_id INTO v_post FROM ranger_post WHERE post_name = 'Volcanoes Post A';
+ 90    sp_assign_post(v_alert2, v_post, v_resp2);
+ 91    check_eq('assign_post: a given post is respected',   'Volcanoes Post A', qv('SELECT post_name FROM ranger_post WHERE post_id = ' || v_post));
+ 92  
+ 93    expect_error('assign_post: unknown post', -20105,
+ 94       'DECLARE p NUMBER := 999999; r NUMBER; BEGIN sp_assign_post(' || v_alert || ', p, r); END;');
+ 95    expect_error('assign_post: unknown alert', -20102,
+ 96       'DECLARE p NUMBER := NULL; r NUMBER; BEGIN sp_assign_post(999999999, p, r); END;');
+ 97    SELECT MIN(alert_id) INTO v_closed FROM fire_alert WHERE status = 'CLOSED' AND alert_id < 900000;
+ 98    expect_error('assign_post: closed alert', -20103,
+ 99       'DECLARE p NUMBER := NULL; r NUMBER; BEGIN sp_assign_post(' || v_closed || ', p, r); END;');
+100  
+101    --------------------------------------------------------------- sp_record_arrival
+102    expect_error('record_arrival: arrival before dispatch', -20107,
+103       'BEGIN sp_record_arrival(' || v_resp || q'[, SYSDATE - 1, 'CONTROLLED'); END;]');
+104    expect_error('record_arrival: invalid outcome', -20107,
+105       'BEGIN sp_record_arrival(' || v_resp || q'[, SYSDATE + 1/24, 'XYZ'); END;]');
+106    expect_error('record_arrival: unknown response', -20106,
+107       q'[BEGIN sp_record_arrival(999999999, SYSDATE, 'CONTROLLED'); END;]');
+108    expect_error('record_arrival: missing outcome', -20109,
+109       'BEGIN sp_record_arrival(' || v_resp || ', SYSDATE, NULL); END;');
+110    sp_record_arrival(v_resp, SYSDATE + 40/1440, 'CONTROLLED');
+111    check_eq('record_arrival: alert becomes RESPONDED', 'RESPONDED',  qv('SELECT status FROM fire_alert WHERE alert_id = ' || v_alert));
+112    check_eq('record_arrival: outcome stored',          'CONTROLLED', qv('SELECT outcome FROM alert_response WHERE response_id = ' || v_resp));
+113  
+114    --------------------------------------------------------------- sp_close_alert
+115    expect_error('close_alert: no team arrived yet', -20108, 'BEGIN sp_close_alert(' || v_alert2 || '); END;');
+116    sp_close_alert(v_alert, 'Closed by test');
+117    check_eq('close_alert: status CLOSED',       'CLOSED', qv('SELECT status FROM fire_alert WHERE alert_id = ' || v_alert));
+118    check_eq('close_alert: closing time filled', '1',      qv('SELECT COUNT(*) FROM fire_alert WHERE closed_at IS NOT NULL AND alert_id = ' || v_alert));
+119    expect_error('close_alert: closing twice',  -20103, 'BEGIN sp_close_alert(' || v_alert || '); END;');
+120    expect_error('close_alert: unknown alert',  -20102, 'BEGIN sp_close_alert(999999999); END;');
+121  
+122    --------------------------------------------------------------- sp_load_hotspots (explicit cursor + BULK COLLECT + FORALL)
+123    -- Three staging rows for a fake year 2019: two valid, one outside Rwanda
+124    INSERT INTO stg_modis_raw (latitude, longitude, brightness, scan, track, acq_date, acq_time, satellite, instrument, confidence, version, bright_t31, frp, daynight, type)
+125    VALUES ('-1.5000', '30.6000', '330.1', '1', '1', '2019-06-01', '0715', 'Terra', 'MODIS', '85', '61.03', '300.1', '30.5', 'D', '0');
+126    INSERT INTO stg_modis_raw (latitude, longitude, brightness, scan, track, acq_date, acq_time, satellite, instrument, confidence, version, bright_t31, frp, daynight, type)
+127    VALUES ('-1.5100', '30.6100', '331.2', '1', '1', '2019-06-01', '0715', 'Terra', 'MODIS', '70', '61.03', '301.2', '12.1', 'D', '0');
+128    INSERT INTO stg_modis_raw (latitude, longitude, brightness, scan, track, acq_date, acq_time, satellite, instrument, confidence, version, bright_t31, frp, daynight, type)
+129    VALUES ('9.0000', '30.6200', '331.2', '1', '1', '2019-06-01', '0715', 'Terra', 'MODIS', '70', '61.03', '301.2', '12.1', 'D', '0');
+130    sp_load_hotspots('modis_2019_Rwanda.csv', v_ins, v_rej);
+131    check_eq('load: valid rows inserted',        '2', TO_CHAR(v_ins));
+132    check_eq('load: invalid row rejected',       '1', TO_CHAR(v_rej));
+133    check_eq('load: batch record_count updated', '2', qv(q'[SELECT record_count FROM import_batch WHERE source_file = 'modis_2019_Rwanda.csv']'));
+134    sp_load_hotspots('modis_2019_Rwanda.csv', v_ins, v_rej);
+135    check_eq('load again: nothing new inserted (duplicates)', '0', TO_CHAR(v_ins));
+136    check_eq('load again: duplicates plus invalid rejected',  '3', TO_CHAR(v_rej));
+137    expect_error('load: file with no staging rows', -20111,
+138       q'[DECLARE i PLS_INTEGER; r PLS_INTEGER; BEGIN sp_load_hotspots('modis_1999_Rwanda.csv', i, r); END;]');
+139    DBMS_OUTPUT.PUT_LINE('------ ' || v_pass || ' passed, ' || v_fail || ' failed ------');
+140    ROLLBACK;
+141  END;
+142  /
+DECLARE
+*
+ERROR at line 1:
+ORA-01400: cannot insert NULL into ("SHEMA_ADMIN"."HOTSPOT_DETECTION"."BATCH_ID")
+ORA-06512: at line 50
+ORA-06512: at line 59
+
+https://docs.oracle.com/error-help/db/ora-01400/
+
+
+More Details :
+https://docs.oracle.com/error-help/db/ora-01400/
+https://docs.oracle.com/error-help/db/ora-06512/
+SQL> SPOOL OFF
