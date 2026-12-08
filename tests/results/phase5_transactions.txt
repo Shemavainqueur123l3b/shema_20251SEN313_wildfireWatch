@@ -1,0 +1,90 @@
+SQL> DECLARE
+  2    v_pass PLS_INTEGER := 0;
+  3    v_fail PLS_INTEGER := 0;
+  4    v_sat    satellite.satellite_id%TYPE;
+  5    v_alert  fire_alert.alert_id%TYPE;
+  6    v_post   ranger_post.post_id%TYPE := 999999;   -- a post that does not exist: the second step fails
+  7    v_resp   alert_response.response_id%TYPE;
+  8    v_when   DATE := TO_DATE('2019-12-26 12:00', 'YYYY-MM-DD HH24:MI');
+  9    v_alerts_before NUMBER;
+ 10    v_resp_before   NUMBER;
+ 11    PROCEDURE check_eq (p_name VARCHAR2, p_expected VARCHAR2, p_actual VARCHAR2) IS
+ 12    BEGIN
+ 13      IF p_expected = p_actual OR (p_expected IS NULL AND p_actual IS NULL) THEN
+ 14        v_pass := v_pass + 1;
+ 15        DBMS_OUTPUT.PUT_LINE('PASS | ' || p_name || ' | expected=' || NVL(p_expected, 'NULL') || ' | actual=' || NVL(p_actual, 'NULL'));
+ 16      ELSE
+ 17        v_fail := v_fail + 1;
+ 18        DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected=' || NVL(p_expected, 'NULL') || ' | actual=' || NVL(p_actual, 'NULL'));
+ 19      END IF;
+ 20    END;
+ 21    -- Runs a PL/SQL block that must raise the given error number
+ 22    PROCEDURE expect_error (p_name VARCHAR2, p_code PLS_INTEGER, p_block VARCHAR2) IS
+ 23    BEGIN
+ 24      EXECUTE IMMEDIATE p_block;
+ 25      v_fail := v_fail + 1;
+ 26      DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected error ' || p_code || ' | actual=no error');
+ 27    EXCEPTION WHEN OTHERS THEN
+ 28      IF SQLCODE = p_code THEN
+ 29        v_pass := v_pass + 1;
+ 30        DBMS_OUTPUT.PUT_LINE('PASS | ' || p_name || ' | expected error ' || p_code || ' | actual=' || SUBSTR(SQLERRM, 1, 110));
+ 31      ELSE
+ 32        v_fail := v_fail + 1;
+ 33        DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected error ' || p_code || ' | actual=' || SUBSTR(SQLERRM, 1, 110));
+ 34      END IF;
+ 35    END;
+ 36    -- Runs a query that returns one value and gives it back as text (PL/SQL cannot take a subquery as an argument)
+ 37    FUNCTION qv (p_sql VARCHAR2) RETURN VARCHAR2 IS
+ 38      v VARCHAR2(4000);
+ 39    BEGIN
+ 40      EXECUTE IMMEDIATE p_sql INTO v;
+ 41      RETURN v;
+ 42    END;
+ 43    PROCEDURE add_det (p_when DATE, p_lon NUMBER, p_conf NUMBER, p_frp NUMBER, p_lat NUMBER DEFAULT -1.5) IS
+ 44    BEGIN
+ 45      INSERT INTO hotspot_detection (batch_id, satellite_id, type_code, latitude, longitude, acq_datetime,
+ 46                                     brightness_k, bright_t31_k, scan_km, track_km, frp_mw, confidence, day_night)
+ 47      VALUES ((SELECT MIN(batch_id) FROM import_batch), (SELECT MIN(satellite_id) FROM satellite), 0, p_lat, p_lon, p_when,
+ 48              330, 300, 1, 1, p_frp, p_conf, 'D');
+ 49    END;
+ 50  BEGIN
+ 51    SELECT MIN(satellite_id) INTO v_sat FROM satellite;
+ 52    add_det(v_when, 30.5000, 95, 60);
+ 53    SELECT COUNT(*) INTO v_alerts_before FROM fire_alert;
+ 54    SELECT COUNT(*) INTO v_resp_before   FROM alert_response;
+ 55  
+ 56    -- A unit of work done by hand: step 1 works, step 2 fails, ROLLBACK TO SAVEPOINT undoes step 1 as well
+ 57    SAVEPOINT before_unit;
+ 58    sp_open_alert(v_when, v_sat, v_alert);
+ 59    check_eq('step 1 worked: the alert exists inside the unit', '1', qv('SELECT COUNT(*) FROM fire_alert WHERE alert_id = ' || v_alert));
+ 60    BEGIN
+ 61      sp_assign_post(v_alert, v_post, v_resp);
+ 62    EXCEPTION WHEN OTHERS THEN
+ 63      check_eq('step 2 failed with an unknown post', '-20105', TO_CHAR(SQLCODE));
+ 64      ROLLBACK TO SAVEPOINT before_unit;
+ 65    END;
+ 66  
+ 67    check_eq('after rollback: alert count unchanged',    TO_CHAR(v_alerts_before), qv('SELECT COUNT(*) FROM fire_alert'));
+ 68    check_eq('after rollback: response count unchanged', TO_CHAR(v_resp_before),   qv('SELECT COUNT(*) FROM alert_response'));
+ 69    check_eq('after rollback: detection has no alert again', '1',
+ 70             qv(q'[SELECT COUNT(*) FROM hotspot_detection WHERE alert_id IS NULL AND acq_datetime = TO_DATE('2019-12-26 12:00','YYYY-MM-DD HH24:MI')]'));
+ 71  
+ 72    -- Where COMMIT belongs: the procedures never commit. The program that calls them commits once the whole unit worked.
+ 73    -- This test ends with ROLLBACK so that your real data is not changed.
+ 74    DBMS_OUTPUT.PUT_LINE('------ ' || v_pass || ' passed, ' || v_fail || ' failed ------');
+ 75    ROLLBACK;
+ 76  END;
+ 77  /
+DECLARE
+*
+ERROR at line 1:
+ORA-06502: PL/SQL: value or conversion error: number precision too large
+ORA-06512: at line 6
+
+https://docs.oracle.com/error-help/db/ora-06502/
+
+
+More Details :
+https://docs.oracle.com/error-help/db/ora-06502/
+https://docs.oracle.com/error-help/db/ora-06512/
+SQL> SPOOL OFF

@@ -1,0 +1,129 @@
+SQL> DECLARE
+  2    v_pass PLS_INTEGER := 0;
+  3    v_fail PLS_INTEGER := 0;
+  4    PROCEDURE check_eq (p_name VARCHAR2, p_expected VARCHAR2, p_actual VARCHAR2) IS
+  5    BEGIN
+  6      IF p_expected = p_actual OR (p_expected IS NULL AND p_actual IS NULL) THEN
+  7        v_pass := v_pass + 1;
+  8        DBMS_OUTPUT.PUT_LINE('PASS | ' || p_name || ' | expected=' || NVL(p_expected, 'NULL') || ' | actual=' || NVL(p_actual, 'NULL'));
+  9      ELSE
+ 10        v_fail := v_fail + 1;
+ 11        DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected=' || NVL(p_expected, 'NULL') || ' | actual=' || NVL(p_actual, 'NULL'));
+ 12      END IF;
+ 13    END;
+ 14    -- Runs a PL/SQL block that must raise the given error number
+ 15    PROCEDURE expect_error (p_name VARCHAR2, p_code PLS_INTEGER, p_block VARCHAR2) IS
+ 16    BEGIN
+ 17      EXECUTE IMMEDIATE p_block;
+ 18      v_fail := v_fail + 1;
+ 19      DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected error ' || p_code || ' | actual=no error');
+ 20    EXCEPTION WHEN OTHERS THEN
+ 21      IF SQLCODE = p_code THEN
+ 22        v_pass := v_pass + 1;
+ 23        DBMS_OUTPUT.PUT_LINE('PASS | ' || p_name || ' | expected error ' || p_code || ' | actual=' || SUBSTR(SQLERRM, 1, 110));
+ 24      ELSE
+ 25        v_fail := v_fail + 1;
+ 26        DBMS_OUTPUT.PUT_LINE('FAIL | ' || p_name || ' | expected error ' || p_code || ' | actual=' || SUBSTR(SQLERRM, 1, 110));
+ 27      END IF;
+ 28    END;
+ 29    -- Runs a query that returns one value and gives it back as text (PL/SQL cannot take a subquery as an argument)
+ 30    FUNCTION qv (p_sql VARCHAR2) RETURN VARCHAR2 IS
+ 31      v VARCHAR2(4000);
+ 32    BEGIN
+ 33      EXECUTE IMMEDIATE p_sql INTO v;
+ 34      RETURN v;
+ 35    END;
+ 36    PROCEDURE add_det (p_when DATE, p_lon NUMBER, p_conf NUMBER, p_frp NUMBER, p_lat NUMBER DEFAULT -1.5) IS
+ 37    BEGIN
+ 38      INSERT INTO hotspot_detection (batch_id, satellite_id, type_code, latitude, longitude, acq_datetime,
+ 39                                     brightness_k, bright_t31_k, scan_km, track_km, frp_mw, confidence, day_night)
+ 40      VALUES ((SELECT MIN(batch_id) FROM import_batch), (SELECT MIN(satellite_id) FROM satellite), 0, p_lat, p_lon, p_when,
+ 41              330, 300, 1, 1, p_frp, p_conf, 'D');
+ 42    END;
+ 43  BEGIN
+ 44    -- fn_calc_risk_level: normal, edges on the thresholds, invalid
+ 45    check_eq('risk: low fire',                    'LOW',      fn_calc_risk_level(10, 90));
+ 46    check_eq('risk: frp 19.99 just below medium', 'LOW',      fn_calc_risk_level(19.99, 90));
+ 47    check_eq('risk: frp 20 exactly (edge)',       'MEDIUM',   fn_calc_risk_level(20, 90));
+ 48    check_eq('risk: frp 50 exactly (edge)',       'HIGH',     fn_calc_risk_level(50, 10));
+ 49    check_eq('risk: frp 100 conf 80 (edge)',      'CRITICAL', fn_calc_risk_level(100, 80));
+ 50    check_eq('risk: frp 100 conf 79 (edge)',      'HIGH',     fn_calc_risk_level(100, 79));
+ 51    expect_error('risk: negative frp',   -20109, q'[DECLARE v VARCHAR2(20); BEGIN v := fn_calc_risk_level(-1, 50); END;]');
+ 52    expect_error('risk: confidence 101', -20109, q'[DECLARE v VARCHAR2(20); BEGIN v := fn_calc_risk_level(10, 101); END;]');
+ 53    expect_error('risk: NULL input',     -20109, q'[DECLARE v VARCHAR2(20); BEGIN v := fn_calc_risk_level(NULL, 50); END;]');
+ 54  
+ 55    -- fn_haversine_km
+ 56    check_eq('distance: same point is 0',              '0.000', TO_CHAR(fn_haversine_km(-1.95, 30.06, -1.95, 30.06), 'FM9990.000'));
+ 57    check_eq('distance: Nyarugenge to Gasabo centres', '8.682', TO_CHAR(fn_haversine_km(-1.95, 30.06, -1.90, 30.12), 'FM9990.000'));
+ 58    check_eq('distance: symmetric',
+ 59             TO_CHAR(fn_haversine_km(-1.95, 30.06, -1.90, 30.12), 'FM9990.000'),
+ 60             TO_CHAR(fn_haversine_km(-1.90, 30.12, -1.95, 30.06), 'FM9990.000'));
+ 61    expect_error('distance: NULL coordinate', -20109, q'[DECLARE v NUMBER; BEGIN v := fn_haversine_km(NULL, 30, -1, 30); END;]');
+ 62  
+ 63    -- fn_nearest_post (posts come from 07_load_tables.sql)
+ 64    check_eq('nearest post to a point near Gatsibo', 'Gatsibo Forest Post', qv(q'[SELECT post_name FROM ranger_post WHERE post_id = fn_nearest_post(-1.5, 30.5)]'));
+ 65    check_eq('nearest post to a Nyungwe south point', 'Nyungwe South Post',  qv(q'[SELECT post_name FROM ranger_post WHERE post_id = fn_nearest_post(-2.6, 29.3)]'));
+ 66    check_eq('nearest post when standing on a post',  'Volcanoes Post A',    qv(q'[SELECT post_name FROM ranger_post WHERE post_id = fn_nearest_post(-1.46, 29.55)]'));
+ 67    expect_error('nearest post: NULL latitude', -20109, q'[DECLARE v NUMBER; BEGIN v := fn_nearest_post(NULL, 30); END;]');
+ 68  
+ 69    -- fn_response_minutes: test data is created here and rolled back at the end
+ 70    INSERT INTO fire_alert (alert_id, risk_level, status, opened_at) VALUES (900001, 'LOW', 'DISPATCHED', TO_DATE('2019-12-31 10:00', 'YYYY-MM-DD HH24:MI'));
+ 71    INSERT INTO alert_response (response_id, alert_id, post_id, dispatched_at, arrived_at)
+ 72      VALUES (900001, 900001, (SELECT MIN(post_id) FROM ranger_post), TO_DATE('2019-12-31 10:00', 'YYYY-MM-DD HH24:MI'), TO_DATE('2019-12-31 10:45', 'YYYY-MM-DD HH24:MI'));
+ 73    INSERT INTO alert_response (response_id, alert_id, post_id, dispatched_at)
+ 74      VALUES (900002, 900001, (SELECT MIN(post_id) FROM ranger_post), TO_DATE('2019-12-31 10:00', 'YYYY-MM-DD HH24:MI'));
+ 75    INSERT INTO alert_response (response_id, alert_id, post_id, dispatched_at, arrived_at)
+ 76      VALUES (900003, 900001, (SELECT MIN(post_id) FROM ranger_post), TO_DATE('2019-12-31 10:00', 'YYYY-MM-DD HH24:MI'), TO_DATE('2019-12-31 10:00', 'YYYY-MM-DD HH24:MI'));
+ 77    check_eq('minutes: 45 minutes',                  '45', TO_CHAR(fn_response_minutes(900001)));
+ 78    check_eq('minutes: not arrived yet is NULL',     NULL, TO_CHAR(fn_response_minutes(900002)));
+ 79    check_eq('minutes: arrived at same time (edge)', '0',  TO_CHAR(fn_response_minutes(900003)));
+ 80    expect_error('minutes: unknown response', -20106, q'[DECLARE v NUMBER; BEGIN v := fn_response_minutes(999999999); END;]');
+ 81  
+ 82    -- fn_is_valid_detection
+ 83    check_eq('valid: normal detection',               'Y', fn_is_valid_detection(-1.5, 30.5, 90, 20));
+ 84    check_eq('valid: latitude -3.0 exactly (edge)',   'Y', fn_is_valid_detection(-3.0, 30.5, 90, 20));
+ 85    check_eq('valid: latitude -3.01 (edge, outside)', 'N', fn_is_valid_detection(-3.01, 30.5, 90, 20));
+ 86    check_eq('valid: longitude outside Rwanda',       'N', fn_is_valid_detection(-1.5, 35, 90, 20));
+ 87    check_eq('valid: confidence 100 (edge)',          'Y', fn_is_valid_detection(-1.5, 30.5, 100, 20));
+ 88    check_eq('valid: confidence 101',                 'N', fn_is_valid_detection(-1.5, 30.5, 101, 20));
+ 89    check_eq('valid: negative fire power',            'N', fn_is_valid_detection(-1.5, 30.5, 90, -1));
+ 90    check_eq('valid: NULL coordinate',                'N', fn_is_valid_detection(NULL, 30.5, 90, 20));
+ 91    DBMS_OUTPUT.PUT_LINE('------ ' || v_pass || ' passed, ' || v_fail || ' failed ------');
+ 92    ROLLBACK;
+ 93  END;
+ 94  /
+PASS | risk: low fire | expected=LOW | actual=LOW
+PASS | risk: frp 19.99 just below medium | expected=LOW | actual=LOW
+PASS | risk: frp 20 exactly (edge) | expected=MEDIUM | actual=MEDIUM
+PASS | risk: frp 50 exactly (edge) | expected=HIGH | actual=HIGH
+PASS | risk: frp 100 conf 80 (edge) | expected=CRITICAL | actual=CRITICAL
+PASS | risk: frp 100 conf 79 (edge) | expected=HIGH | actual=HIGH
+PASS | risk: negative frp | expected error -20109 | actual=ORA-20109: Risk level needs fire power >= 0 and confidence between 0 and 100
+PASS | risk: confidence 101 | expected error -20109 | actual=ORA-20109: Risk level needs fire power >= 0 and confidence between 0 and 100
+PASS | risk: NULL input | expected error -20109 | actual=ORA-20109: Risk level needs fire power >= 0 and confidence between 0 and 100
+PASS | distance: same point is 0 | expected=0.000 | actual=0.000
+PASS | distance: Nyarugenge to Gasabo centres | expected=8.682 | actual=8.682
+PASS | distance: symmetric | expected=8.682 | actual=8.682
+PASS | distance: NULL coordinate | expected error -20109 | actual=ORA-20109: Distance needs four coordinates
+PASS | nearest post to a point near Gatsibo | expected=Gatsibo Forest Post | actual=Gatsibo Forest Post
+PASS | nearest post to a Nyungwe south point | expected=Nyungwe South Post | actual=Nyungwe South Post
+PASS | nearest post when standing on a post | expected=Volcanoes Post A | actual=Volcanoes Post A
+PASS | nearest post: NULL latitude | expected error -20109 | actual=ORA-20109: Nearest post needs a latitude and a longitude
+PASS | minutes: 45 minutes | expected=45 | actual=45
+PASS | minutes: not arrived yet is NULL | expected=NULL | actual=NULL
+PASS | minutes: arrived at same time (edge) | expected=0 | actual=0
+PASS | minutes: unknown response | expected error -20106 | actual=ORA-20106: Response 999999999 does not exist
+PASS | valid: normal detection | expected=Y | actual=Y
+PASS | valid: latitude -3.0 exactly (edge) | expected=Y | actual=Y
+PASS | valid: latitude -3.01 (edge, outside) | expected=N | actual=N
+PASS | valid: longitude outside Rwanda | expected=N | actual=N
+PASS | valid: confidence 100 (edge) | expected=Y | actual=Y
+PASS | valid: confidence 101 | expected=N | actual=N
+PASS | valid: negative fire power | expected=N | actual=N
+PASS | valid: NULL coordinate | expected=N | actual=N
+------ 29 passed, 0 failed ------
+
+
+PL/SQL procedure successfully completed.
+
+SQL> SPOOL OFF
