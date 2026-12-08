@@ -1,0 +1,52 @@
+SQL Trace and TKPROF commands
+============================
+Student: Shema Vainqueur
+Student ID: 20251SEN313
+PDB: b_20251sen313_shema_fire_db
+
+Transaction A - indexed reporting query
+---------------------------------------
+ALTER SESSION SET SQL_TRACE=TRUE;
+ALTER SESSION SET TRACEFILE_IDENTIFIER='wildfire_allowed';
+SELECT /* transaction A: indexed hotspot report */
+       satellite_id, COUNT(*) AS hotspot_count, SUM(frp_mw) AS total_frp
+FROM hotspot_detection
+WHERE acq_datetime >= DATE '2025-01-01'
+  AND acq_datetime < DATE '2026-01-01'
+GROUP BY satellite_id
+ORDER BY satellite_id;
+ALTER SESSION SET SQL_TRACE=FALSE;
+
+Transaction B - window/report transaction
+-----------------------------------------
+ALTER SESSION SET SQL_TRACE=TRUE;
+ALTER SESSION SET TRACEFILE_IDENTIFIER='wildfire_window';
+SELECT district_name, month, monthly_hotspots,
+       SUM(monthly_hotspots) OVER (
+         PARTITION BY district_name ORDER BY month
+         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+       ) AS running_hotspots
+FROM (
+  SELECT d.district_name,
+         TO_CHAR(h.acq_datetime, 'YYYY-MM') AS month,
+         COUNT(*) AS monthly_hotspots
+  FROM hotspot_detection h
+  JOIN district d
+    ON d.district_id = (
+      SELECT district_id
+      FROM district
+      ORDER BY fn_haversine_km(h.latitude,h.longitude,centre_latitude,centre_longitude)
+      FETCH FIRST 1 ROW ONLY
+    )
+  WHERE h.acq_datetime >= DATE '2025-01-01'
+  GROUP BY d.district_name, TO_CHAR(h.acq_datetime,'YYYY-MM')
+);
+ALTER SESSION SET SQL_TRACE=FALSE;
+
+Find trace files:
+  SELECT value FROM v$diag_info WHERE name='Default Trace File';
+  SELECT value FROM v$parameter WHERE name='user_dump_dest';
+
+Format each file on the Oracle server:
+  tkprof wildfire_allowed.trc wildfire_allowed.txt EXPLAIN=shema_admin/<password> TABLE=shema_admin.plan_table SYS=NO SORT=(prsela,exeela,fchela)
+  tkprof wildfire_window.trc wildfire_window.txt EXPLAIN=shema_admin/<password> TABLE=shema_admin.plan_table SYS=NO SORT=(prsela,exeela,fchela)
